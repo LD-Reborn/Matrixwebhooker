@@ -121,7 +121,8 @@ def index():
                 "body": {"text": "alert message",
                          "msgtype": "m.text (default) | m.notice",
                          "html": "optional HTML body",
-                         "room_id": "optional override of the bot's default room"},
+                         "room_id": "optional override of the bot's default room",
+                         "edit": "optional event_id: edits that message in place (m.replace) instead of sending a new one"},
             },
             "POST /wait": {
                 "auth": "same API key (names the bot that waits)",
@@ -252,6 +253,22 @@ def webhook():
             return jsonify({"error": "'html' must be a string"}), 400
         payload["format"] = "org.matrix.custom.html"
         payload["formatted_body"] = data["html"]
+
+    # optional in-place edit (Matrix m.replace): "edit" carries the
+    # event_id of a message this bot sent earlier; the room shows one
+    # message whose content is replaced instead of a new notification.
+    edit = data.get("edit")
+    if edit is not None:
+        if not isinstance(edit, str) or not edit.strip():
+            return jsonify({"error": "'edit' must be an event id string"}), 400
+        new_content: dict = {"msgtype": msgtype, "body": text}
+        if data.get("html"):
+            new_content["format"] = "org.matrix.custom.html"
+            new_content["formatted_body"] = data["html"]
+        payload = {"msgtype": msgtype, "body": "* " + text,
+                   "m.new_content": new_content,
+                   "m.relates_to": {"rel_type": "m.replace",
+                                    "event_id": edit}}
 
     try:
         room_id = data.get("room_id") or bot.ensure_room()
