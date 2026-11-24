@@ -83,6 +83,21 @@ class ActionResult:
     texts: list[str] = field(default_factory=list)
 
 
+def server_path(directory: str) -> str:
+    """Absolute location for the OpenCode server.
+
+    The server may run on another OS than the webhooker (e.g. webhooker in a
+    Linux container, ``opencode serve`` on the Windows host): a Windows path
+    (``C:\\...``, ``C:/...``, ``\\\\server\\share``) is already absolute there
+    and must not go through the local ``os.path.abspath``, which would turn it
+    into ``/app/C:\\...``.
+    """
+    if (len(directory) > 2 and directory[1] == ":" and directory[0].isalpha()
+            and directory[2] in "\\/") or directory.startswith("\\\\"):
+        return directory
+    return os.path.abspath(directory)
+
+
 def split_model(spec: str) -> tuple[str, str]:
     """``ollama/bonsai-2:2b`` -> ``('ollama', 'bonsai-2:2b')`` (like ``-m``)."""
     provider, _, model = spec.partition("/")
@@ -130,7 +145,7 @@ class OpenCodeClient:
 
     def default_model(self, directory: str = "") -> tuple[str, str]:
         """The server's default model for a location -> ``(providerID, id)``."""
-        params = ({"location[directory]": os.path.abspath(directory)}
+        params = ({"location[directory]": server_path(directory)}
                   if directory else None)
         data = self._req("GET", "/api/model/default", params=params).get("data") or {}
         provider = data.get("providerID")
@@ -157,7 +172,7 @@ class OpenCodeClient:
             body["agent"] = agent
         if directory:
             # the API insists on an absolute location
-            body["location"] = {"directory": os.path.abspath(directory)}
+            body["location"] = {"directory": server_path(directory)}
         data = self._req("POST", "/api/session", body).get("data") or {}
         sid = data.get("id")
         if not sid:
