@@ -30,6 +30,7 @@ import requests
 
 from crypto import BotCrypto, CryptoError
 from opencode_api import OpenCodeClient
+from claude_api import BackendRouter, ClaudeCliClient
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -469,13 +470,24 @@ class Matrix:
         self.state_dir = state_dir
         self.token: str | None = None
         self.device_id: str | None = None
+        self._user_id: str | None = None      # as the homeserver reports it
         self.http = requests.Session()
         self._login_lock = threading.Lock()   # guards concurrent lazy logins
         self._load_stored_token()
 
     @property
     def user_id(self) -> str:
-        return f"@{self.user}:{urlsplit(self.hs).netloc}"
+        # The MXID's server part is the homeserver's server_name, which need
+        # not match the client URL (e.g. server_name "example.org" served at
+        # "http://example.org:8448" or "https://matrix.example.org").  So ask
+        # the server (login response / whoami) instead of deriving it from
+        # the URL; the URL guess is only a fallback while it is unreachable.
+        if self._user_id is None:
+            try:
+                self._user_id = self.whoami()["user_id"]
+            except (MatrixError, requests.RequestException, KeyError, TypeError):
+                return f"@{self.user}:{urlsplit(self.hs).netloc}"
+        return self._user_id
 
     # -- token cache (state_dir/.token) --------------------------------------
 
@@ -549,6 +561,7 @@ class Matrix:
             data = resp.json()
             self.token = data["access_token"]
             self.device_id = data.get("device_id")
+            self._user_id = data.get("user_id") or self._user_id
             self._save_token()
             print(f"[{self.user}] logged in (device: {self.device_id or 'unknown'})",
                   file=sys.stderr)
@@ -1179,7 +1192,7 @@ class Bot:
         #: per-room /mute state (expiry epoch, None = permanent)
         self.mute = MuteStore(state_dir / "mute.json")
         self._crypto: BotCrypto | None = None
-        self._opencode: OpenCodeClient | None = None
+        self._opencode: BackendRouter | None = None
         #: set by server.py when the bot has "call" enabled (calls.CallManager)
         self.calls = None
 
@@ -1198,11 +1211,15 @@ class Bot:
         return self._crypto
 
     @property
-    def opencode(self) -> OpenCodeClient:
-        """OpenCode server client (lazy; one per bot, thread-safe)."""
+    def opencode(self) -> BackendRouter:
+        """Action backend (lazy; one per bot, thread-safe): the OpenCode
+        server, or the Claude Code CLI for ``claude/…`` models — see
+        ``claude_api``."""
         if self._opencode is None:
-            self._opencode = OpenCodeClient(self.settings.opencode_url,
-                                            self.settings.opencode_password)
+            self._opencode = BackendRouter(
+                OpenCodeClient(self.settings.opencode_url,
+                               self.settings.opencode_password),
+                ClaudeCliClient(self.name))
         return self._opencode
 
     @property
