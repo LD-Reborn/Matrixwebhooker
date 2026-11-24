@@ -25,10 +25,13 @@ import time
 import uuid
 from pathlib import Path
 
-import olm
+try:
+    import olm
+except ImportError:      # python-olm needs a C toolchain to build (no wheels):
+    olm = None           # without it, run without E2E decryption (see end of file)
 
-OlmPreKeyMessage = olm.OlmPreKeyMessage
-OlmMessage = olm.OlmMessage
+OlmPreKeyMessage = olm.OlmPreKeyMessage if olm else None
+OlmMessage = olm.OlmMessage if olm else None
 
 OTK_COUNT = 10          # one-time curve25519 keys to keep registered
 
@@ -497,3 +500,54 @@ class BotCrypto:
             return False
         with self._lock:
             return any(sk == sender_key for sk, _ in self._groups)
+
+
+class _NoCrypto:
+    """Stand-in for ``BotCrypto`` when python-olm is not installed.
+
+    Plaintext rooms work as usual; encrypted messages stay unreadable
+    (``decrypt_room_content`` raises ``CryptoError``, which every caller
+    already handles like a missing room key).
+    """
+
+    MEGOLM = "m.megolm.v1.aes-sha2"
+    _warned = False
+
+    def __init__(self, client, state_dir: Path, on_log=None):
+        self.on_log = on_log or (lambda msg: print(f"[crypto] {msg}", flush=True))
+
+    @property
+    def ready(self) -> bool:
+        return False
+
+    def _warn(self) -> None:
+        if not _NoCrypto._warned:
+            _NoCrypto._warned = True
+            self.on_log("python-olm is not installed: encrypted rooms cannot be "
+                        "read (plaintext rooms work as usual)")
+
+    def share_keys(self, include_device_keys: bool = True) -> dict:
+        return {}
+
+    def refresh_one_time_keys(self) -> None:
+        pass
+
+    def handle_todevice(self, events: list[dict]) -> None:
+        pass
+
+    def find_device_with_curve(self, user_id: str, curve_key: str) -> str | None:
+        return None
+
+    def request_room_key(self, *args, **kwargs) -> None:
+        pass
+
+    def decrypt_room_content(self, content: dict) -> dict:
+        self._warn()
+        raise CryptoError("E2E decryption unavailable (python-olm not installed)")
+
+    def has_key_for(self, sender_key: str | None) -> bool:
+        return False
+
+
+if olm is None:
+    BotCrypto = _NoCrypto  # noqa: F811
