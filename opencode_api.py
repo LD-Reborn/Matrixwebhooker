@@ -21,10 +21,11 @@ Flow per action (verified against opencode v2.1.4):
      are auto-approved in between (``GET/POST /api/session/<id>/permission``)
      so a headless session can never block on an invisible prompt.  While
      the turn runs, an ``on_text`` callback already receives every *output*
-     segment the model finishes (a ``text`` part followed by another part —
-     the model moved on to a tool call or new text; reasoning and tool
-     parts are never reported), so a voice call can speak those instead of
-     making the caller wait for the final answer;
+     segment the model finishes — the text parts of *completed* step
+     messages (a tool call ends a step; parts stay empty until their
+     message completes), never reasoning or tool parts — so a voice call
+     can speak those instead of making the caller wait for the final
+     answer;
   5. ``POST /api/session/<id>/interrupt`` stops a running turn (the room's
      bare ``stop``), ``DELETE /api/session/<id>`` cleans up.
 
@@ -353,34 +354,50 @@ class OpenCodeClient:
                         log) -> None:
         """Hand the running turn's *finished* output segments to ``on_text``.
 
-        The newest assistant message streams its parts (reasoning / text /
-        tool); a text part is finished once anything follows it — the model
-        moved on to a tool call or new text.  The part still being written
-        (the last one) is left alone: when the turn ends it belongs to the
-        final answer in ``result.text``.  Reasoning (think) and tool parts
-        are never reported — a caller who listens only wants the output.
-        ``reported`` tracks already-delivered (message id, part index) pairs;
-        ``baseline_id`` excludes the previous answer of a kept session.
+        Reality of the message list (probed against a live server): a turn
+        spans several assistant messages — one per step, the ones ending in
+        a tool call carry ``finish="tool-calls"`` — and a streaming
+        message's parts stay EMPTY until the message itself completes; the
+        narration only becomes readable the moment its step ends, while
+        the next step (or the tool) is still running.  So: walk every
+        assistant message newer than ``baseline_id`` (the kept session's
+        previous answer), take the text parts of *completed* messages
+        (reasoning and tool parts are never reported), and skip the last
+        text part of the newest one — that is the answer the turn ends
+        with, and it arrives whole with the idle as ``result.text``.
+        ``reported`` already-delivered (message id, part index) pairs.
         """
-        assistant = next((m for m in messages
-                          if m.get("type") == "assistant"), None)
-        if not assistant or str(assistant.get("id") or "") == baseline_id:
-            return
-        mid = str(assistant.get("id") or "")
-        parts = [p for p in assistant.get("content") or [] if isinstance(p, dict)]
-        for i, part in enumerate(parts[:-1]):    # the last part may still stream
-            if str(part.get("type") or "").casefold() != "text":
+        first = True
+        for m in messages:                       # newest first
+            if m.get("type") != "assistant":
                 continue
-            if (mid, i) in reported:
-                continue
-            reported.add((mid, i))
-            text = str(part.get("text") or "").strip()
-            if not text:
-                continue
-            try:
-                on_text(text)
-            except Exception as exc:  # noqa: BLE001 - a bad callback must not kill the run
-                log(f"[opencode] on_text failed: {exc!r}")
+            mid = str(m.get("id") or "")
+            if mid == baseline_id:
+                break                            # everything older: past turns
+            parts = [p for p in m.get("content") or [] if isinstance(p, dict)]
+            is_first, first = first, False
+            finish = str(m.get("finish") or "")
+            if not finish:
+                continue                         # streaming: parts hold no text yet
+            texts = [(i, p) for i, p in enumerate(parts)
+                     if str(p.get("type") or "").casefold() == "text"]
+            if is_first and texts and finish != "tool-calls":
+                # the newest message may be ending the turn right here —
+                # its last text part is the answer, arriving with the idle
+                # whole as ``result.text`` (finish="tool-calls" proves more
+                # steps follow, so there every text part is narration)
+                texts = texts[:-1]
+            for i, part in texts:
+                if (mid, i) in reported:
+                    continue
+                reported.add((mid, i))
+                text = str(part.get("text") or "").strip()
+                if not text:
+                    continue
+                try:
+                    on_text(text)
+                except Exception as exc:  # noqa: BLE001 - a bad callback must not kill the run
+                    log(f"[opencode] on_text failed: {exc!r}")
 
     def _await_turn(self, result: ActionResult, timeout: float, cancel,
                     keep_session: bool, log, prior_idle=frozenset(),
