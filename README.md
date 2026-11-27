@@ -549,7 +549,10 @@ How it behaves:
   caller hears "ich schaue kurz in die Config …" instead of waiting for the
   final result in silence; reasoning and tool phases are never spoken, and
   the final answer then only speaks what has not been spoken yet; the
-  `thinking_cue` only comes while nothing has been narrated yet.
+  `thinking_cue` only comes while nothing has been narrated yet. Every
+  call prompt gets a tail appended telling the model exactly that (its
+  interim text is read aloud too — so it should narrate) and which language
+  to speak (the configured `language`, the one whisper transcribes in).
 - Call actions run at **medium reasoning effort** by default (`call.effort`:
   `low`/`mid`/`high`/`xhigh`, or `default`/`""` for the model's own default)
   — the room's `/effort` always wins (see "Reasoning effort").
