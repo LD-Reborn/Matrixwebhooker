@@ -1,14 +1,21 @@
 """Speech I/O for Matrix calls: STT and TTS against an OpenAI-compatible gateway.
 
-The gateway (``VOICE_BASE_URL``, e.g. ``https://ai.example.com/token/<token>``)
-serves both directions:
+The gateway (``VOICE_BASE_URL``, e.g. ``https://bifrost.example.com``) serves
+both directions:
 
 * ``POST /v1/audio/transcriptions``  — whisper (multipart upload)
 * ``POST /v1/audio/speech``          — qwen3-tts (returns 16-bit PCM wav)
 
-One quirk of the reverse proxy in front of it: it picks the backend from the
-model name found in the *JSON body or query string*, and a multipart upload
-hides it — so the model is always repeated in the query string.
+When the gateway wants a key (Bifrost virtual keys do), put it in
+``VOICE_API_KEY`` — it goes out as ``Authorization: Bearer`` (which Bifrost
+accepts next to its ``x-bf-vk`` header). The old scheme of embedding the
+credential in the URL path (``…/token/<token>``) is what a token-prefixed
+reverse proxy used before; both keep working, they only differ in where the
+gateway reads its auth from.
+
+One quirk of such a reverse proxy: it picks the backend from the model name
+found in the *JSON body or query string*, and a multipart upload hides it —
+so the model is always repeated in the query string.
 
 TTS takes natural-language style control (``VOICE_TTS_INSTRUCTION``, default
 "Professionell, deutsch.") plus an ISO ``language`` code; fixed phrases are
@@ -39,12 +46,13 @@ class SpeechError(RuntimeError):
 
 @dataclass
 class SpeechConfig:
-    base_url: str                       # .../token/<token>  (no trailing /v1)
+    base_url: str                       # gateway root, no trailing /v1
     stt_model: str = "whisper-large-v3-turbo"
     tts_model: str = "qwen3-tts-customvoice"
     tts_voice: str = ""                 # empty -> the gateway's default voice
     tts_instruction: str = "Professionell, deutsch."   # qwen3-tts style control
     language: str = ""                  # e.g. "de"; empty -> whisper auto-detect
+    api_key: str = ""                   # VOICE_API_KEY: sent as Authorization: Bearer
 
     @classmethod
     def from_env(cls) -> "SpeechConfig | None":
@@ -59,6 +67,7 @@ class SpeechConfig:
             tts_instruction=os.environ.get(
                 "VOICE_TTS_INSTRUCTION", cls.tts_instruction).strip(),
             language=os.environ.get("VOICE_LANGUAGE", "").strip(),
+            api_key=os.environ.get("VOICE_API_KEY", "").strip(),
         )
 
 
@@ -146,6 +155,12 @@ class Speech:
             url += "?" + urlencode(params)
         return url
 
+    def _headers(self) -> dict[str, str]:
+        """Auth header for gateways that want a key (empty when none is set)."""
+        if self.cfg.api_key:
+            return {"Authorization": f"Bearer {self.cfg.api_key}"}
+        return {}
+
     def transcribe(self, pcm: bytes, rate: int, language: str | None = None) -> str:
         """whisper: 16-bit mono pcm -> text ('' when nothing was understood)."""
         import requests      # local import: the HTTP server works without it
@@ -159,6 +174,7 @@ class Speech:
         try:
             resp = requests.post(
                 self._url("audio/transcriptions", params),
+                headers=self._headers(),
                 files={"file": ("speech.wav", pcm_to_wav(pcm, rate), "audio/wav")},
                 data=form, timeout=self.timeout)
         except requests.RequestException as exc:
@@ -198,6 +214,7 @@ class Speech:
         t0 = time.monotonic()
         try:
             resp = requests.post(self._url("audio/speech"), json=payload,
+                                 headers=self._headers(),
                                  timeout=self.tts_timeout, stream=True)
         except requests.RequestException as exc:
             raise SpeechError(f"tts request failed: {exc}") from exc
@@ -207,6 +224,7 @@ class Speech:
             payload.pop("language")
             try:
                 resp = requests.post(self._url("audio/speech"), json=payload,
+                                     headers=self._headers(),
                                      timeout=self.tts_timeout, stream=True)
             except requests.RequestException as exc:
                 raise SpeechError(f"tts request failed: {exc}") from exc
