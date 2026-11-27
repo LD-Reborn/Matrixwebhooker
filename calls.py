@@ -232,8 +232,10 @@ def call_stage_direction(language: str, narrate: bool = True) -> str:
             "no markdown, no emoji.")
     if narrate:
         text += (" Text you print before or between tool calls is read aloud "
-                 "too - open with one short sentence saying what you are "
-                 "doing, so the caller is not left in silence while you work.")
+                 "too - you MUST open with one short sentence saying what you "
+                 "are about to do, before your first tool call, and narrate "
+                 "again after each tool result, so the caller is not left in "
+                 "silence while you work.")
     return text
 
 
