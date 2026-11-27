@@ -90,6 +90,12 @@ def split_model(spec: str) -> tuple[str, str]:
     return provider, model
 
 
+def _idle_key(m: dict):
+    """Stable identity of an idle event (falls back to its timestamp —
+    see the turn-matching in ``_await_turn``)."""
+    return m.get("id") or m.get("messageID") or ("t", m.get("time_created"))
+
+
 class OpenCodeClient:
     """Talks to one ``opencode serve`` instance (thread-safe: requests.Session)."""
 
@@ -216,6 +222,19 @@ class OpenCodeClient:
         except OpenCodeError:
             pass
 
+    def turn_baseline(self, session_id: str) -> tuple[str, frozenset]:
+        """``(newest assistant id, existing idle ids)`` — what the history
+        holds *before* a new prompt goes in: the newest assistant message is
+        an earlier turn's answer (interim reporting must never re-read it)
+        and the idle events are the earlier turns' endings (this turn's
+        wait must not accept one as its own, see ``_await_turn``)."""
+        messages = self._req(
+            "GET", f"/api/session/{session_id}/message").get("data") or []
+        baseline = next((str(m.get("id") or "") for m in messages
+                         if m.get("type") == "assistant"), "")
+        return baseline, frozenset(_idle_key(m) for m in messages
+                                   if m.get("type") == "idle")
+
     def session_activity(self, session_id: str) -> str:
         """One-shot snapshot of what a running session is doing (``/status``).
 
@@ -230,9 +249,11 @@ class OpenCodeClient:
                 "GET", f"/api/session/{session_id}/message").get("data") or []
         except OpenCodeError:
             return "unknown"
-        for m in messages:                       # newest first
-            if m.get("type") == "idle":
-                return "idle"
+        for m in messages:                       # newest first: whichever
+            if m.get("type") == "idle":          # of the two comes first,
+                return "idle"                    # decides busy or not —
+            if m.get("type") == "assistant":     # a continued turn keeps
+                break                            # the older idles in history
         assistant = next((m for m in messages
                           if m.get("type") == "assistant"), None)
         parts = [p for p in ((assistant or {}).get("content") or [])
@@ -312,30 +333,20 @@ class OpenCodeClient:
         """
         log = log or (lambda m: print(m, file=sys.stderr, flush=True))
         result = ActionResult(session_id=session_id)
-        # the newest assistant message *before* the prompt is an old answer:
-        # interim reporting must never re-read it (a kept session's history
-        # still holds it while the new turn has not produced one yet)
-        baseline = self._latest_assistant_id(session_id) if on_text else ""
         try:
+            # both baselines in one read: the newest assistant message is an
+            # earlier turn's *answer* (interim reporting must never re-read
+            # it) and the existing idle events are earlier turns' *endings*
+            # (this turn's wait must not accept one as its own, _await_turn)
+            baseline, prior_idle = self.turn_baseline(session_id)
             self.send_prompt(session_id, prompt)
         except OpenCodeError as exc:
             result.outcome = "error"
             result.error = str(exc)
             return result
         return self._await_turn(result, timeout, cancel, keep_session, log,
-                                on_text=on_text, baseline_id=baseline)
-
-    def _latest_assistant_id(self, session_id: str) -> str:
-        """Id of the newest assistant message (``""`` if none / unreachable)."""
-        try:
-            messages = self._req(
-                "GET", f"/api/session/{session_id}/message").get("data") or []
-        except OpenCodeError:
-            return ""
-        for m in messages:                       # newest first
-            if m.get("type") == "assistant":
-                return str(m.get("id") or "")
-        return ""
+                                prior_idle, on_text=on_text,
+                                baseline_id=baseline)
 
     @staticmethod
     def _report_interim(messages, on_text, reported: set, baseline_id: str,
@@ -372,13 +383,22 @@ class OpenCodeClient:
                 log(f"[opencode] on_text failed: {exc!r}")
 
     def _await_turn(self, result: ActionResult, timeout: float, cancel,
-                    keep_session: bool, log, on_text=None,
-                    baseline_id: str = "") -> ActionResult:
+                    keep_session: bool, log, prior_idle=frozenset(),
+                    on_text=None, baseline_id: str = "") -> ActionResult:
         """Poll ``result``'s session until the turn ends; fills in the
         result's ``outcome``/``text``/``error``.  With ``on_text`` set,
         every output segment the model finishes before the turn ends is
         reported there (``baseline_id`` = the kept session's previous
         answer, see ``_report_interim``).
+
+        Only an idle whose id is not in ``prior_idle`` (the idle events
+        that were already in the history when this prompt went in) ends
+        the wait — the history keeps *every* turn's idle, so a
+        continuation that accepts any idle reads the previous turn's
+        ending on its very first poll: the room then gets the last
+        answer posted again, or a 🤔 "produced no text" while the model
+        has barely started. A fresh session passes no prior idles: it
+        cannot have one yet.
 
         Afterwards the session is deleted unless it *failed* (kept for
         inspection in the TUI) or ``keep_session`` was set — the caller
@@ -403,7 +423,9 @@ class OpenCodeClient:
                 self.approve_permissions(result.session_id, seen_perms, log)
                 messages = self._req(
                     "GET", f"/api/session/{result.session_id}/message").get("data") or []
-                idle = next((m for m in messages if m.get("type") == "idle"), None)
+                idle = next((m for m in messages
+                             if m.get("type") == "idle"
+                             and _idle_key(m) not in prior_idle), None)
                 if idle is None:
                     if on_text is not None:
                         self._report_interim(messages, on_text, reported,
