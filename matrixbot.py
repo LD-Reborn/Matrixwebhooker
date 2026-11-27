@@ -134,7 +134,10 @@ class CallConfig:
     """Answering MatrixRTC (Element Call) calls — ``bots.json`` -> ``"call"``.
 
     ``action`` runs per heard utterance on the OpenCode server; its final
-    assistant text is what the bot speaks back.  On top of the trigger
+    assistant text is what the bot speaks back — with ``speak_interim``
+    already while the action runs: every output segment the model finishes
+    between its think/tool phases is spoken as it appears, and the answer
+    then only speaks what has not been spoken yet.  On top of the trigger
     placeholders the prompt also gets ``{{transcript}}`` (what was heard);
     ``action.timeout`` bounds one answer (default 90 s).
     ``rooms`` restricts which rooms the bot joins calls in (display names or
@@ -149,6 +152,11 @@ class CallConfig:
     language: str = ""
     thinking_cue: str = "Einen Moment."   # spoken while the action is still running
     cue_after: float = 2.0                # seconds before that cue
+    speak_interim: bool = True    # speak the model's output segments while
+                                  # the action runs, not just the final answer
+    effort: str = "medium"        # reasoning-effort variant for call runs
+                                  # ("" = the model's default; the room's
+                                  # /effort always wins)
     log_transcripts: bool = True          # post heard + answer into the room
     max_answer_chars: int = 220   # spoken answers are clipped to this (tts is
                                   # ~3.5x the length of what it speaks)
@@ -218,6 +226,14 @@ def call_config_from(entry: dict, path: Path, templates: dict) -> CallConfig:
         raise ConfigError(f"{path}: 'call.max_seconds' must be between 30 and 7200")
     if not 5 <= ring_seconds <= 300:
         raise ConfigError(f"{path}: 'call.ring_seconds' must be between 5 and 300")
+    effort = str(raw.get("effort", "medium")).strip().casefold()
+    if effort in ("", "default"):
+        effort = ""
+    elif effort in ("mid", "medium"):
+        effort = "medium"
+    elif effort not in ("low", "high", "xhigh"):
+        raise ConfigError(f"{path}: 'call.effort' must be one of "
+                          "default/low/mid/high/xhigh")
     return CallConfig(
         enabled=bool(raw.get("enabled", True)),
         action=action,
@@ -228,6 +244,8 @@ def call_config_from(entry: dict, path: Path, templates: dict) -> CallConfig:
         language=str(raw.get("language") or ""),
         thinking_cue=str(raw.get("thinking_cue", "Einen Moment.")),
         cue_after=cue_after,
+        speak_interim=bool(raw.get("speak_interim", True)),
+        effort=effort,
         log_transcripts=bool(raw.get("log_transcripts", True)),
         max_answer_chars=max_answer_chars,
         sorry_line=str(raw.get("sorry_line",

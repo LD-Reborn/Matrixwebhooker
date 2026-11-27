@@ -11,7 +11,11 @@ joins a call that someone else started in a room it is in:
   3. we join the LiveKit SFU, listen to the other participants, cut their
      speech into utterances (energy VAD), send each utterance to whisper,
      run the configured action on the OpenCode server with the transcript
-     and speak the answer back through the TTS gateway;
+     and speak the answer back through the TTS gateway — with
+     ``speak_interim`` (the default) already while the action runs: every
+     output segment the model emits between its think and tool phases is
+     spoken as it finishes, so the caller is narrated instead of waiting
+     in silence;
   4. when the last other membership disappears (or the slot closes, or a bare
      ``stop`` arrives, or ``max_seconds`` elapse) we withdraw our membership
      and leave.
@@ -275,6 +279,9 @@ class CallSession:
         self._skip_leave = False        # replaced by a newer session
         self._timed_out = False         # the answer action ran past its timeout
         self._failed = False            # the answer action failed outright
+        self._interim_spoken = 0        # output segments already spoken while the action ran
+        self._full_answer = ""          # the action's complete answer (for the room log)
+        self._speak_lock = None         # asyncio.Lock, created on the call's loop
         self._source = None
         self._thread: threading.Thread | None = None
         self.tag = f"[call:{self.bot.name}:{room_id[:14]}]"
@@ -669,10 +676,14 @@ class CallSession:
             return
         _log(f"{self.tag} heard: {text[:120]}")
         self.utterances += 1
-        fut = loop.run_in_executor(None, self._run_action, text)
+        self._interim_spoken = 0
+        self._full_answer = ""
+        fut = loop.run_in_executor(None, self._run_action, text, loop)
         if self.cfg.thinking_cue:
             done, _ = await asyncio.wait({fut}, timeout=self.cfg.cue_after)
-            if not done and not self.stopping.is_set():
+            # while the model is already narrating (interim speech) the
+            # "one moment" cue would only talk over it
+            if not done and not self.stopping.is_set() and not self._interim_spoken:
                 await self._speak(self.cfg.thinking_cue, cached=True)
         answer = await fut
         _log(f"{self.tag} agent answered in {time.monotonic() - t_start:.1f}s")
@@ -688,7 +699,8 @@ class CallSession:
         elif self._failed and self.cfg.error_line:
             await self._speak(self.cfg.error_line, cached=True, t0=t_start)
         if self.cfg.log_transcripts:
-            await loop.run_in_executor(None, self._log_to_room, text, answer)
+            await loop.run_in_executor(
+                None, self._log_to_room, text, self._full_answer or answer)
 
     def _log_to_room(self, heard: str, answer: str) -> None:
         """Keep a written record of the call in the room itself."""
@@ -700,7 +712,21 @@ class CallSession:
 
     async def _speak(self, text: str, cached: bool = False,
                      t0: float = 0.0) -> None:
-        """Speak ``text``.
+        """Speak ``text`` (the thinking cue, an interim output segment and
+        the final answer all come through here — one lock so two of them
+        never interleave audio frames)."""
+        import asyncio
+
+        if self._source is None:
+            return
+        if self._speak_lock is None:      # created on the call's loop thread
+            self._speak_lock = asyncio.Lock()
+        async with self._speak_lock:
+            await self._speak_now(text, cached=cached, t0=t0)
+
+    async def _speak_now(self, text: str, cached: bool = False,
+                         t0: float = 0.0) -> None:
+        """``_speak`` with the lock held.
 
         ``t0`` (a time.monotonic reading for when the caller finished speaking)
         is only used to log how long the answer took to start.
@@ -749,8 +775,19 @@ class CallSession:
             while self._source.queued_duration > 1000 and not self._interrupted:
                 await asyncio.sleep(0.05)
 
-    def _run_action(self, transcript: str) -> str:
-        """Run the configured action; its final assistant text is the answer."""
+    def _run_action(self, transcript: str, loop=None) -> str:
+        """Run the configured action; returns what is still to be spoken.
+
+        The answer is the action's final assistant text.  With
+        ``speak_interim`` the model's *output* segments — the text it emits
+        between its think and tool phases — are already spoken while the
+        action runs (``on_text`` delivers each one once the model has moved
+        on), and the returned text then only holds what has not been spoken
+        yet.  ``loop`` is the call's event loop: interim speech is
+        scheduled onto it and this thread waits for each segment.
+        """
+        import asyncio
+
         action = self.cfg.action
         if action is None:
             _log(f"{self.tag} call enabled but 'call.action' is not configured")
@@ -771,18 +808,42 @@ class CallSession:
         }
         self._timed_out = False
         self._failed = False
+        spoken: list[str] = []
+
+        def on_text(segment: str) -> None:
+            # runs on the polling thread: speak the finished segment before
+            # the next one arrives, so the caller hears them in order
+            spoken.append(segment)
+            self._interim_spoken += 1
+            if self.stopping.is_set() or loop is None:
+                return
+            text = clip_for_speech(segment, self.cfg.max_answer_chars)
+            _log(f"{self.tag} interim output -> tts: {text[:100]}")
+            try:
+                asyncio.run_coroutine_threadsafe(self._speak(text), loop).result()
+            except Exception as exc:  # noqa: BLE001 - interim speech must not kill the answer
+                _log(f"{self.tag} interim speech failed: {exc!r}")
+
         result = self.bot.opencode.run(
             title=f"MatrixWebhooker call {self.bot.name} {self.room_name or self.room_id}",
             prompt=render_text(action.prompt, values),
             system=action.system, model=action.model, agent=action.agent,
             directory=action.directory or str(BASE_DIR),
-            variant=self.bot.effort.get(self.room_id),
+            # calls are latency-sensitive: medium is the balance between
+            # thinking speed and quality; the room's /effort always wins
+            variant=self.bot.effort.get(self.room_id) or self.cfg.effort,
             timeout=action.timeout, cancel=lambda: self.stopping.is_set(),
             keep_session=action.keep_session,
+            on_text=on_text if self.cfg.speak_interim else None,
             log=lambda m: _log(f"{self.tag} {m}"))
         if result.outcome == "timeout":
             self._timed_out = True
         elif result.outcome == "succeeded":
+            self._full_answer = result.text
+            # the spoken segments were exactly the leading text parts of this
+            # answer — drop them, the caller must not hear them twice
+            if spoken and result.texts[: len(spoken)] == spoken:
+                return "\n".join(result.texts[len(spoken):]).strip()
             return result.text
         elif result.outcome != "interrupted":
             self._failed = True

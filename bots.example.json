@@ -45,6 +45,8 @@
         "greeting": "Hallo, ich bin der Bot.",
         "thinking_cue": "Einen Moment.",
         "cue_after": 2.0,
+        "speak_interim": true,
+        "effort": "medium",
         "rooms": [
           "Grafana Bot Alerts"
         ],

@@ -344,8 +344,9 @@ required, the whole message must be the command:
 
 The setting is remembered per room (in the bot's state dir, so it survives
 restarts) and becomes the model `variant` of every action run started in
-that room afterwards — trigger runs and voice-call actions alike. If the
-action pins no `model`, the server's default model for the session's
+that room afterwards — trigger runs and voice-call actions alike (voice-call
+actions default to `medium` even without an override, see "Voice calls"). If
+the action pins no `model`, the server's default model for the session's
 directory is resolved (`GET /api/model/default`) so the variant can still
 be applied.
 
@@ -541,6 +542,17 @@ How it behaves:
   placeholders plus **`{{transcript}}`**, and its **final assistant text is
   what gets spoken** — keep answers short, TTS costs roughly 3× the audio
   length.
+- While the action runs, the model **narrates** what it does (default on,
+  `speak_interim: false` turns it off): a turn is think → output → tool call,
+  often repeating — every finished *output* segment (the text between the
+  think and tool phases) is spoken as soon as the model moves on, so the
+  caller hears "ich schaue kurz in die Config …" instead of waiting for the
+  final result in silence; reasoning and tool phases are never spoken, and
+  the final answer then only speaks what has not been spoken yet; the
+  `thinking_cue` only comes while nothing has been narrated yet.
+- Call actions run at **medium reasoning effort** by default (`call.effort`:
+  `low`/`mid`/`high`/`xhigh`, or `default`/`""` for the model's own default)
+  — the room's `/effort` always wins (see "Reasoning effort").
 - Turn taking: while the bot speaks, incoming audio has to be
   `echo_factor` (default 2.5) times louder than `vad_threshold` to count —
   that is its own voice coming back through your microphone. Speak clearly

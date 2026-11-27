@@ -19,7 +19,12 @@ Flow per action (verified against opencode v2.1.4):
      message appears — its ``outcome`` is succeeded/failed/interrupted; the
      answer is the text of the newest assistant message; permission asks
      are auto-approved in between (``GET/POST /api/session/<id>/permission``)
-     so a headless session can never block on an invisible prompt;
+     so a headless session can never block on an invisible prompt.  While
+     the turn runs, an ``on_text`` callback already receives every *output*
+     segment the model finishes (a ``text`` part followed by another part —
+     the model moved on to a tool call or new text; reasoning and tool
+     parts are never reported), so a voice call can speak those instead of
+     making the caller wait for the final answer;
   5. ``POST /api/session/<id>/interrupt`` stops a running turn (the room's
      bare ``stop``), ``DELETE /api/session/<id>`` cleans up.
 
@@ -40,7 +45,7 @@ from __future__ import annotations
 import os
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import requests
 
@@ -66,11 +71,15 @@ class ActionResult:
     ``outcome``: ``succeeded`` | ``failed`` | ``interrupted`` | ``timeout``
     | ``error`` (client/server problem). ``text`` is the newest assistant
     message (empty unless succeeded), ``error`` the server's error note.
+    ``texts`` is that message's text parts individually — a streaming
+    caller (a voice call) that already spoke the leading segments can
+    speak just the rest.
     """
     text: str = ""
     outcome: str = "error"
     error: str = ""
     session_id: str = ""
+    texts: list[str] = field(default_factory=list)
 
 
 def split_model(spec: str) -> tuple[str, str]:
@@ -255,7 +264,7 @@ class OpenCodeClient:
     def run(self, *, title: str, prompt: str, system: str = "", model: str = "",
             agent: str = "", directory: str = "", variant: str = "",
             timeout: float = 300.0, cancel=None, keep_session: bool = False,
-            on_session=None, log=None) -> ActionResult:
+            on_session=None, on_text=None, log=None) -> ActionResult:
         """Create a fresh session, prompt it, wait for the answer.
 
         ``variant`` is the model's reasoning-effort variant (the room's
@@ -263,7 +272,10 @@ class OpenCodeClient:
         between requests — when it turns True the run is interrupted (the
         room's ``stop``). ``on_session`` receives the session id as soon as
         it exists, so a stop can interrupt it even before the first poll
-        and a ``/btw`` can steer it while it runs.
+        and a ``/btw`` can steer it while it runs. ``on_text`` receives
+        every output segment the model finishes *while the turn is still
+        running* (see ``_report_interim``) — the voice call speaks those
+        instead of only the final answer.
         """
         log = log or (lambda m: print(m, file=sys.stderr, flush=True))
         result = ActionResult()
@@ -283,11 +295,13 @@ class OpenCodeClient:
             result.outcome = "error"
             result.error = str(exc)
             return result
-        return self._await_turn(result, timeout, cancel, keep_session, log)
+        return self._await_turn(result, timeout, cancel, keep_session, log,
+                                on_text=on_text)
 
     def continue_session(self, session_id: str, *, prompt: str,
                          timeout: float = 300.0, cancel=None,
-                         keep_session: bool = False, log=None) -> ActionResult:
+                         keep_session: bool = False, on_text=None,
+                         log=None) -> ActionResult:
         """Send another prompt to an *existing* session (the room's live
         conversation) and wait for the answer exactly like ``run``.
 
@@ -298,18 +312,73 @@ class OpenCodeClient:
         """
         log = log or (lambda m: print(m, file=sys.stderr, flush=True))
         result = ActionResult(session_id=session_id)
+        # the newest assistant message *before* the prompt is an old answer:
+        # interim reporting must never re-read it (a kept session's history
+        # still holds it while the new turn has not produced one yet)
+        baseline = self._latest_assistant_id(session_id) if on_text else ""
         try:
             self.send_prompt(session_id, prompt)
         except OpenCodeError as exc:
             result.outcome = "error"
             result.error = str(exc)
             return result
-        return self._await_turn(result, timeout, cancel, keep_session, log)
+        return self._await_turn(result, timeout, cancel, keep_session, log,
+                                on_text=on_text, baseline_id=baseline)
+
+    def _latest_assistant_id(self, session_id: str) -> str:
+        """Id of the newest assistant message (``""`` if none / unreachable)."""
+        try:
+            messages = self._req(
+                "GET", f"/api/session/{session_id}/message").get("data") or []
+        except OpenCodeError:
+            return ""
+        for m in messages:                       # newest first
+            if m.get("type") == "assistant":
+                return str(m.get("id") or "")
+        return ""
+
+    @staticmethod
+    def _report_interim(messages, on_text, reported: set, baseline_id: str,
+                        log) -> None:
+        """Hand the running turn's *finished* output segments to ``on_text``.
+
+        The newest assistant message streams its parts (reasoning / text /
+        tool); a text part is finished once anything follows it — the model
+        moved on to a tool call or new text.  The part still being written
+        (the last one) is left alone: when the turn ends it belongs to the
+        final answer in ``result.text``.  Reasoning (think) and tool parts
+        are never reported — a caller who listens only wants the output.
+        ``reported`` tracks already-delivered (message id, part index) pairs;
+        ``baseline_id`` excludes the previous answer of a kept session.
+        """
+        assistant = next((m for m in messages
+                          if m.get("type") == "assistant"), None)
+        if not assistant or str(assistant.get("id") or "") == baseline_id:
+            return
+        mid = str(assistant.get("id") or "")
+        parts = [p for p in assistant.get("content") or [] if isinstance(p, dict)]
+        for i, part in enumerate(parts[:-1]):    # the last part may still stream
+            if str(part.get("type") or "").casefold() != "text":
+                continue
+            if (mid, i) in reported:
+                continue
+            reported.add((mid, i))
+            text = str(part.get("text") or "").strip()
+            if not text:
+                continue
+            try:
+                on_text(text)
+            except Exception as exc:  # noqa: BLE001 - a bad callback must not kill the run
+                log(f"[opencode] on_text failed: {exc!r}")
 
     def _await_turn(self, result: ActionResult, timeout: float, cancel,
-                    keep_session: bool, log) -> ActionResult:
+                    keep_session: bool, log, on_text=None,
+                    baseline_id: str = "") -> ActionResult:
         """Poll ``result``'s session until the turn ends; fills in the
-        result's ``outcome``/``text``/``error``.
+        result's ``outcome``/``text``/``error``.  With ``on_text`` set,
+        every output segment the model finishes before the turn ends is
+        reported there (``baseline_id`` = the kept session's previous
+        answer, see ``_report_interim``).
 
         Afterwards the session is deleted unless it *failed* (kept for
         inspection in the TUI) or ``keep_session`` was set — the caller
@@ -317,6 +386,7 @@ class OpenCodeClient:
         """
         try:
             seen_perms: set = set()
+            reported: set = set()
             deadline = time.monotonic() + timeout
             while True:
                 if cancel is not None and cancel():
@@ -335,6 +405,9 @@ class OpenCodeClient:
                     "GET", f"/api/session/{result.session_id}/message").get("data") or []
                 idle = next((m for m in messages if m.get("type") == "idle"), None)
                 if idle is None:
+                    if on_text is not None:
+                        self._report_interim(messages, on_text, reported,
+                                             baseline_id, log)
                     continue
                 result.outcome = idle.get("outcome") or "failed"
                 error = idle.get("error")
@@ -363,6 +436,7 @@ class OpenCodeClient:
                             continue
                         parts = [c.get("text", "") for c in m.get("content") or []
                                  if c.get("type") == "text"]
+                        result.texts = [p.strip() for p in parts if p and p.strip()]
                         result.text = "\n".join(p for p in parts if p).strip()
                         break
                 return result
