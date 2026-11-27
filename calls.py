@@ -206,6 +206,37 @@ def _rms(data: bytes) -> float:
     return (sum(s * s for s in samples) / len(samples)) ** 0.5
 
 
+#: language code -> English name for the call stage direction (a bare code
+#: says too little to a small model); unknown codes are used as-is
+LANGUAGE_NAMES = {"de": "German", "en": "English", "fr": "French", "es": "Spanish",
+                  "it": "Italian", "nl": "Dutch", "pl": "Polish", "pt": "Portuguese",
+                  "ru": "Russian", "tr": "Turkish", "ar": "Arabic"}
+
+
+def call_stage_direction(language: str, narrate: bool = True) -> str:
+    """Tail appended to every call prompt (the user message the model sees).
+
+    The model has to know two things its action's system prompt tends to
+    forget: that its *interim* text is read aloud too (so it should narrate
+    what it is doing instead of silently calling tools), and which language
+    to speak — ``language`` is the room's ``call.language``, the same code
+    whisper was told to transcribe in.
+    """
+    if language:
+        lang = LANGUAGE_NAMES.get(language.lower(), language)
+        where = f"Speak {lang} - the transcript above is in it."
+    else:
+        where = "Speak the language of the transcript above."
+    text = ("\n\nReminder: everything you print is read aloud to the caller "
+            "through speech synthesis. " + where + " Plain spoken sentences, "
+            "no markdown, no emoji.")
+    if narrate:
+        text += (" Text you print before or between tool calls is read aloud "
+                 "too - open with one short sentence saying what you are "
+                 "doing, so the caller is not left in silence while you work.")
+    return text
+
+
 def clip_for_speech(text: str, limit: int = 220) -> str:
     """Shorten an answer at a sentence boundary.
 
@@ -824,9 +855,11 @@ class CallSession:
             except Exception as exc:  # noqa: BLE001 - interim speech must not kill the answer
                 _log(f"{self.tag} interim speech failed: {exc!r}")
 
+        prompt = render_text(action.prompt, values) + call_stage_direction(
+            self.cfg.language, self.cfg.speak_interim)
         result = self.bot.opencode.run(
             title=f"MatrixWebhooker call {self.bot.name} {self.room_name or self.room_id}",
-            prompt=render_text(action.prompt, values),
+            prompt=prompt,
             system=action.system, model=action.model, agent=action.agent,
             directory=action.directory or str(BASE_DIR),
             # calls are latency-sensitive: medium is the balance between
