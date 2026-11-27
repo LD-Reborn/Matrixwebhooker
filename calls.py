@@ -873,8 +873,10 @@ class CallSession:
             self._timed_out = True
         elif result.outcome == "succeeded":
             self._full_answer = result.text
-            # the spoken segments were exactly the leading text parts of this
-            # answer — drop them, the caller must not hear them twice
+            # when a turn's steps shared one final message, the spoken
+            # segments are its leading text parts — drop them so the caller
+            # does not hear them twice (with one message per step the answer
+            # text never contained them and this check simply misses)
             if spoken and result.texts[: len(spoken)] == spoken:
                 return "\n".join(result.texts[len(spoken):]).strip()
             return result.text
