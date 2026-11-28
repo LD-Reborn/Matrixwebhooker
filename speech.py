@@ -53,6 +53,8 @@ class SpeechConfig:
     tts_instruction: str = "Professionell, deutsch."   # qwen3-tts style control
     language: str = ""                  # e.g. "de"; empty -> whisper auto-detect
     api_key: str = ""                   # VOICE_API_KEY: sent as Authorization: Bearer
+    tts_stream_batch: int = 16          # code frames per flush; 0 -> one-shot
+    tts_sample_rate: int = 24000        # rate of the headerless pcm stream
 
     @classmethod
     def from_env(cls) -> "SpeechConfig | None":
@@ -68,6 +70,8 @@ class SpeechConfig:
                 "VOICE_TTS_INSTRUCTION", cls.tts_instruction).strip(),
             language=os.environ.get("VOICE_LANGUAGE", "").strip(),
             api_key=os.environ.get("VOICE_API_KEY", "").strip(),
+            tts_stream_batch=int(os.environ.get("VOICE_TTS_STREAM_BATCH", "16") or 0),
+            tts_sample_rate=int(os.environ.get("VOICE_TTS_RATE", "24000") or 24000),
         )
 
 
@@ -122,6 +126,46 @@ def resample(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
         else:
             out[i] = src[min(j, len(src) - 1)]
     return out.tobytes()
+
+
+class StreamResampler:
+    """Stateful linear resample across stream chunks.
+
+    ``resample()`` restarts at position 0 for every call, which would click at
+    every network-chunk seam and shift the pitch over time; this keeps the
+    interpolation position (and the one sample straddling the seam) between
+    feeds.  16-bit mono in, 16-bit mono out.
+    """
+
+    def __init__(self, src_rate: int, dst_rate: int):
+        self.step = src_rate / dst_rate
+        self._pos = 0.0                   # global read position, samples @ src
+        self._base = 0                    # global index of _pend[0]
+        self._pend: array.array = array.array("h")
+        self._byte = b""                  # half sample straddling a chunk edge
+
+    def feed(self, pcm: bytes) -> bytes:
+        if self._byte:                    # network chunks may split int16 samples
+            pcm = self._byte + pcm
+            self._byte = b""
+        if len(pcm) % 2:
+            self._byte, pcm = pcm[-1:], pcm[:-1]
+        if self.step == 1.0 or not pcm:
+            return pcm
+        s = self._pend + array.array("h", pcm)
+        out = array.array("h")
+        while True:
+            j = int(self._pos - self._base)
+            if j + 1 >= len(s):
+                break                     # need the next chunk's first sample
+            f = (self._pos - self._base) - j
+            out.append(int(s[j] * (1 - f) + s[j + 1] * f))
+            self._pos += self.step
+        # keep the straddling sample, drop everything fully consumed
+        j = max(int(self._pos - self._base) - 1, 0)
+        self._base += j
+        self._pend = s[j:]
+        return out.tobytes()
 
 
 def tone(seconds: float, freq: float = 440.0, rate: int = 48000, amp: int = 6000) -> bytes:
@@ -252,6 +296,81 @@ class Speech:
                     f"in {wall:.1f}s (first byte {first or wall:.1f}s, "
                     f"{len(raw) / 1024:.0f} KB)")
         return pcm, rate
+
+    def synthesize_stream(self, text: str, voice: str | None = None,
+                          language: str | None = None):
+        """qwen3-tts: text -> iterator of (pcm16-le mono bytes, sample_rate).
+
+        Uses the server's OpenAI-style live streaming (``stream_format`` +
+        ``stream_batch_size``): the backend flushes pcm as soon as a batch of
+        code frames is synthesized, so the first tuple arrives after ~1 s
+        instead of after the whole clip.  The headerless ``pcm`` response
+        format avoids the wav header entirely; its rate comes from
+        ``VOICE_TTS_RATE`` (24000), not from a header.
+
+        The caller MUST exhaust the iterator or ``close()`` it; closing drops
+        the HTTP connection, which also stops the synthesis server-side.
+        With ``tts_stream_batch = 0`` this degrades to one one-shot tuple
+        (same behavior as synthesize()).
+        """
+        if self.cfg.tts_stream_batch <= 0:
+            pcm, rate = self.synthesize(text, voice=voice, language=language)
+            yield pcm, rate
+            return
+
+        import requests
+
+        payload = {"model": self.cfg.tts_model, "input": text,
+                   "response_format": "pcm",
+                   "stream": True, "stream_format": "audio",
+                   "stream_batch_size": self.cfg.tts_stream_batch}
+        v = voice if voice is not None else self.cfg.tts_voice
+        if v:
+            payload["voice"] = v
+        if self.cfg.tts_instruction:
+            payload["instructions"] = self.cfg.tts_instruction
+        lang = language if language is not None else self.cfg.language
+        if lang:
+            payload["language"] = lang
+        t0 = time.monotonic()
+        try:
+            resp = requests.post(self._url("audio/speech"), json=payload,
+                                 headers=self._headers(),
+                                 timeout=self.tts_timeout, stream=True)
+        except requests.RequestException as exc:
+            raise SpeechError(f"tts request failed: {exc}") from exc
+        if resp.status_code >= 400 and "language" in payload:
+            # a code the tts backend does not know: speak anyway, uncontrolled
+            resp.close()
+            payload.pop("language")
+            try:
+                resp = requests.post(self._url("audio/speech"), json=payload,
+                                     headers=self._headers(),
+                                     timeout=self.tts_timeout, stream=True)
+            except requests.RequestException as exc:
+                raise SpeechError(f"tts request failed: {exc}") from exc
+        if resp.status_code >= 400:
+            detail = resp.text[:200]
+            resp.close()
+            raise SpeechError(f"tts http {resp.status_code}: {detail}")
+        rate = self.cfg.tts_sample_rate
+        first: float | None = None
+        total = 0
+        try:
+            for chunk in resp.iter_content(65536):
+                if not chunk:
+                    continue
+                if first is None:
+                    first = time.monotonic() - t0
+                total += len(chunk)
+                yield chunk, rate
+        except requests.RequestException as exc:
+            raise SpeechError(f"tts stream failed: {exc}") from exc
+        finally:
+            resp.close()
+            self.on_log(f"tts stream: {len(text)} chars -> {total / 2 / rate:.1f}s "
+                        f"of audio, first chunk {first or 0:.1f}s, "
+                        f"{total / 1024:.0f} KB in {time.monotonic() - t0:.1f}s)")
 
     def cached(self, text: str, rate: int = 48000,
                language: str | None = None) -> bytes:
