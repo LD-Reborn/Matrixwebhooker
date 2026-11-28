@@ -764,6 +764,12 @@ class CallSession:
         ``t0`` (a time.monotonic reading for when the caller finished speaking)
         is only used to log how long the answer took to start.
 
+        Answers go through ``synthesize_stream``: the gateway flushes pcm
+        while it is still synthesizing, so the first frames reach the SFU
+        after ~1 s instead of after the whole clip — the caller can interrupt
+        during synthesis and we then drop the request, not just the audio.
+        Cached phrases stay one-shot (they are read from disk).
+
         One request per answer, deliberately: the tts backend serializes (two
         concurrent requests take exactly as long as two in a row), so
         splitting an answer only moves the wait into the middle of the
@@ -773,40 +779,77 @@ class CallSession:
 
         from livekit import rtc
 
+        from speech import StreamResampler
+
         if self._source is None:
             return
         loop = asyncio.get_running_loop()
+        size = int(OUT_RATE * FRAME_MS / 1000) * 2
+        left = b""
+        spoken = 0.0
+
+        async def push(pcm: bytes) -> bool:
+            """Frame-split ``pcm`` and capture it; False -> stop speaking."""
+            nonlocal left, spoken
+            buf = left + pcm
+            for i in range(0, len(buf) - size + 1, size):
+                if self.stopping.is_set() or self._interrupted:
+                    if self._interrupted:
+                        _log(f"{self.tag} stopped speaking after {spoken:.1f}s "
+                             "(the caller interrupted)")
+                    return False
+                await self._source.capture_frame(
+                    rtc.AudioFrame(buf[i:i + size], OUT_RATE, 1, size // 2))
+                spoken += FRAME_MS / 1000
+                while self._source.queued_duration > 1000 and not self._interrupted:
+                    await asyncio.sleep(0.05)
+            left = buf[len(buf) - len(buf) % size:]
+            # half-duplex: keep the echo damp ahead of whatever is queued
+            self._echo_until = max(
+                self._echo_until,
+                time.monotonic() + self._source.queued_duration / 1000 + 0.5)
+            return True
+
+        gen = None
         try:
             if cached:
                 pcm = await loop.run_in_executor(
                     None, lambda: self.mgr.speech.cached(text, OUT_RATE,
                                                          self.cfg.language))
+                self._interrupted = False
+                seconds = len(pcm) / 2 / OUT_RATE
+                self._echo_until = time.monotonic() + seconds + 0.5
+                _log(f"{self.tag} speaking {seconds:.1f}s: {text[:100]}")
+                await push(pcm)
             else:
-                pcm, rate = await loop.run_in_executor(
-                    None, lambda: self.mgr.speech.synthesize(
-                        text, language=self.cfg.language or None))
-                pcm = resample(pcm, rate, OUT_RATE)
+                gen = self.mgr.speech.synthesize_stream(
+                    text, language=self.cfg.language or None)
+                resampler: StreamResampler | None = None
+                first = True
+                while True:
+                    # the generator blocks on the network -> executor thread
+                    nxt = await loop.run_in_executor(None, lambda: next(gen, None))
+                    if nxt is None:
+                        break
+                    chunk, rate = nxt
+                    if first:
+                        first = False
+                        self._interrupted = False
+                        resampler = (StreamResampler(rate, OUT_RATE)
+                                     if rate != OUT_RATE else None)
+                        note = (f" (+{time.monotonic() - t0:.1f}s after the caller)"
+                                if t0 else "")
+                        _log(f"{self.tag} speaking (stream): {text[:100]}{note}")
+                    if not await push(resampler.feed(chunk) if resampler else chunk):
+                        break
         except SpeechError as exc:
             _log(f"{self.tag} {exc}")
             return
-        seconds = len(pcm) / 2 / OUT_RATE
-        note = f" (+{time.monotonic() - t0:.1f}s after the caller)" if t0 else ""
-        _log(f"{self.tag} speaking {seconds:.1f}s: {text[:100]}{note}")
-        self._interrupted = False
-        self._echo_until = time.monotonic() + seconds + 0.5
-        size = int(OUT_RATE * FRAME_MS / 1000) * 2
-        for i in range(0, len(pcm), size):
-            if self.stopping.is_set():
-                return
-            if self._interrupted:
-                _log(f"{self.tag} stopped speaking after {i / 2 / OUT_RATE:.1f}s "
-                     "(the caller interrupted)")
-                return
-            chunk = pcm[i:i + size]
-            await self._source.capture_frame(
-                rtc.AudioFrame(chunk, OUT_RATE, 1, len(chunk) // 2))
-            while self._source.queued_duration > 1000 and not self._interrupted:
-                await asyncio.sleep(0.05)
+        finally:
+            if gen is not None:
+                # still-open generator (interrupted/stopped/exception): the
+                # close tears down the http request and the synthesis with it
+                await loop.run_in_executor(None, gen.close)
 
     def _run_action(self, transcript: str, loop=None) -> str:
         """Run the configured action; returns what is still to be spoken.
