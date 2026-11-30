@@ -905,13 +905,22 @@ class WaitRegistry:
 
 
 def format_history(messages: list[dict]) -> str:
-    """The ``{{msg}}`` value: one line per message, newest last."""
+    """The ``{{msg}}`` value: one line per message, newest last.
+
+    Reactions (``read_messages`` includes them) get an explicit line too:
+    rendered as a body-less message they read as a blank reply the sender
+    "posted", which sent more than one model hunting for a bug that was
+    never there — the empty message is the digest, not the room."""
     lines = []
     for m in messages:
-        body = " ".join(str(m.get("body", "")).split())
         sender = m.get("sender") or "?"
         ts = m.get("ts")
         when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts / 1000)) if ts else "?"
+        if m.get("type") == "m.reaction":
+            key = " ".join(str(m.get("key", "")).split()) or "?"
+            lines.append(f"[{when}] {sender} reacted with {key}")
+            continue
+        body = " ".join(str(m.get("body", "")).split())
         lines.append(f"[{when}] {sender}: {body}")
     return "\n".join(lines)
 
