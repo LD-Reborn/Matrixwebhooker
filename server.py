@@ -377,13 +377,14 @@ def main() -> None:
         act = bot.cfg.call.action
         call = (f"call=on({(act.model if act and act.model else 'default model')})"
                 if bot.cfg.call.enabled else "call=off")
-        print(f"bot: {bot.name} ({bot.user_id}) "
+        print(f"bot: {bot.name} ({bot.user_id}) on {bot.homeserver} "
               f"room={bot.room_id_cached_or_pinned() or '(resolved on first use)'} "
               f"triggers=[{', '.join(trig) or 'none'}] {call}")
         w = MessageWatcher(bot, WAITERS, peer_ids=peer_ids)
         w.start()
         watchers.append(w)
-    print(f"Webhooker ready: {len(BOTS)} bot(s) on {settings.homeserver} "
+    servers = ", ".join(sorted({b.homeserver for b in BOTS.values()}))
+    print(f"Webhooker ready: {len(BOTS)} bot(s) on {servers} "
           f"({len(watchers)} watcher(s) active, code {app_version()})")
     app.run(host=settings.host, port=settings.port, debug=False, threaded=True)
 
