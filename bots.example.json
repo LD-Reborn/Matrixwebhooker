@@ -22,6 +22,15 @@
       "room_name": null
     },
     {
+      "_comment": "Bot on another homeserver: 'homeserver' (client URL) and 'invite_user' override MATRIX_HOME_SERVER / MATRIX_INVITE_USER from .env for this bot only.",
+      "name": "other_server_bot",
+      "user": "other_server_bot",
+      "password": "change-me",
+      "api_key": "change-me-too",
+      "homeserver": "https://matrix.example.org",
+      "invite_user": "@me:example.org"
+    },
+    {
       "name": "grafana_bot",
       "user": "grafana_bot",
       "password": "change-me",

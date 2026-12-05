@@ -8,7 +8,10 @@ Configuration
 ``.env``       shared settings: homeserver, invite user, HTTP bind, OpenCode
                server (``OPENCODE_SERVER_URL`` / ``OPENCODE_SERVER_PASSWORD``)
 ``bots.json``  roster of bot accounts; each bot has its own Matrix login
-               and its own API key for the webhook API (see bots.example.json)
+               and its own API key for the webhook API (see bots.example.json).
+               Optional per bot: ``homeserver`` (client URL) and
+               ``invite_user`` override the ``.env`` values, so one webhooker
+               can run bots on several homeservers.
 
 Per-bot runtime state (cached access token, remembered room id) is stored
 under ``MATRIX_STATE_DIR/<bot-name>/`` (defaults to the app directory).
@@ -30,6 +33,7 @@ import requests
 
 from crypto import BotCrypto, CryptoError
 from opencode_api import OpenCodeClient
+from claude_api import BackendRouter, ClaudeCliClient
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -276,6 +280,11 @@ class BotConfig:
     room_name: str | None = None    # name for the auto-created room
     triggers: list[Trigger] = field(default_factory=list)
     call: CallConfig = field(default_factory=CallConfig)
+    #: client URL of this bot's homeserver; None = MATRIX_HOME_SERVER (.env)
+    homeserver: str | None = None
+    #: invited into this bot's auto-created room; None = MATRIX_INVITE_USER
+    #: (.env), "" = nobody (key present but empty/null in bots.json)
+    invite_user: str | None = None
 
 
 @dataclass
@@ -394,6 +403,16 @@ def load_settings() -> Settings:
                 raise ConfigError(f"{path}: {where}: "
                                   "'context' must be between 1 and 100")
             triggers.append(Trigger(room=troom, action=action, context=context))
+        bot_hs = str(entry.get("homeserver") or "").strip().rstrip("/") or None
+        if bot_hs and not bot_hs.startswith(("http://", "https://")):
+            raise ConfigError(f"{path}: bots[{i}] ('{name}'): 'homeserver' must be "
+                              "the client URL (http:// or https://...)")
+        bot_invite: str | None = None
+        if "invite_user" in entry:
+            bot_invite = str(entry.get("invite_user") or "").strip()
+            if bot_invite and not (bot_invite.startswith("@") and ":" in bot_invite):
+                raise ConfigError(f"{path}: bots[{i}] ('{name}'): 'invite_user' must "
+                                  "be a user id (\"@user:domain\") or empty")
         bots.append(BotConfig(
             name=name,
             user=user,
@@ -403,6 +422,8 @@ def load_settings() -> Settings:
             room_name=str(entry.get("room_name") or "").strip() or None,
             triggers=triggers,
             call=call_config_from(entry, path, templates),
+            homeserver=bot_hs,
+            invite_user=bot_invite,
         ))
 
     return Settings(
@@ -469,13 +490,24 @@ class Matrix:
         self.state_dir = state_dir
         self.token: str | None = None
         self.device_id: str | None = None
+        self._user_id: str | None = None      # as the homeserver reports it
         self.http = requests.Session()
         self._login_lock = threading.Lock()   # guards concurrent lazy logins
         self._load_stored_token()
 
     @property
     def user_id(self) -> str:
-        return f"@{self.user}:{urlsplit(self.hs).netloc}"
+        # The MXID's server part is the homeserver's server_name, which need
+        # not match the client URL (e.g. server_name "example.org" served at
+        # "http://example.org:8448" or "https://matrix.example.org").  So ask
+        # the server (login response / whoami) instead of deriving it from
+        # the URL; the URL guess is only a fallback while it is unreachable.
+        if self._user_id is None:
+            try:
+                self._user_id = self.whoami()["user_id"]
+            except (MatrixError, requests.RequestException, KeyError, TypeError):
+                return f"@{self.user}:{urlsplit(self.hs).netloc}"
+        return self._user_id
 
     # -- token cache (state_dir/.token) --------------------------------------
 
@@ -549,6 +581,7 @@ class Matrix:
             data = resp.json()
             self.token = data["access_token"]
             self.device_id = data.get("device_id")
+            self._user_id = data.get("user_id") or self._user_id
             self._save_token()
             print(f"[{self.user}] logged in (device: {self.device_id or 'unknown'})",
                   file=sys.stderr)
@@ -1173,13 +1206,14 @@ class Bot:
         self.settings = settings
         state_dir = settings.state_dir / cfg.name
         state_dir.mkdir(parents=True, exist_ok=True)
-        self.client = Matrix(settings.homeserver, cfg.user, cfg.password, state_dir)
+        self.client = Matrix(cfg.homeserver or settings.homeserver,
+                             cfg.user, cfg.password, state_dir)
         #: per-room /effort overrides (room id -> OpenCode model variant)
         self.effort = EffortStore(state_dir / "effort.json")
         #: per-room /mute state (expiry epoch, None = permanent)
         self.mute = MuteStore(state_dir / "mute.json")
         self._crypto: BotCrypto | None = None
-        self._opencode: OpenCodeClient | None = None
+        self._opencode: BackendRouter | None = None
         #: set by server.py when the bot has "call" enabled (calls.CallManager)
         self.calls = None
 
@@ -1198,16 +1232,25 @@ class Bot:
         return self._crypto
 
     @property
-    def opencode(self) -> OpenCodeClient:
-        """OpenCode server client (lazy; one per bot, thread-safe)."""
+    def opencode(self) -> BackendRouter:
+        """Action backend (lazy; one per bot, thread-safe): the OpenCode
+        server, or the Claude Code CLI for ``claude/…`` models — see
+        ``claude_api``."""
         if self._opencode is None:
-            self._opencode = OpenCodeClient(self.settings.opencode_url,
-                                            self.settings.opencode_password)
+            self._opencode = BackendRouter(
+                OpenCodeClient(self.settings.opencode_url,
+                               self.settings.opencode_password),
+                ClaudeCliClient(self.name))
         return self._opencode
 
     @property
     def user_id(self) -> str:
         return self.client.user_id
+
+    @property
+    def homeserver(self) -> str:
+        """Client URL this bot talks to (bots.json override or .env)."""
+        return self.client.hs
 
     def room_id_cached_or_pinned(self) -> str | None:
         """Configured or remembered room id, without creating anything."""
@@ -1224,11 +1267,13 @@ class Bot:
         existing = self.room_id_cached_or_pinned()
         if existing:
             return existing
-        invite = self.settings.invite_user
+        invite = (self.cfg.invite_user if self.cfg.invite_user is not None
+                  else self.settings.invite_user)
         if not invite:
             raise MatrixError(0,
-                              f"bot '{self.name}' has no room and MATRIX_INVITE_USER "
-                              "is not set (cannot create and invite)")
+                              f"bot '{self.name}' has no room and neither its "
+                              "'invite_user' (bots.json) nor MATRIX_INVITE_USER is "
+                              "set (cannot create and invite)")
         name = self.cfg.room_name or default_room_name(self.cfg.name)
         room_id = self.client.create_room(name, invite, topic=f"{name} — bot alerts")
         (self.client.state_dir / ".room_id").write_text(room_id + "\n", encoding="utf-8")
@@ -1240,6 +1285,7 @@ class Bot:
         out = {
             "name": self.name,
             "user": self.user_id,
+            "homeserver": self.homeserver,
             "connected": self.client.token is not None,
             "room": self.room_id_cached_or_pinned(),
         }

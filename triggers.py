@@ -1826,7 +1826,8 @@ class MessageWatcher:
                 agent=agent, directory=directory,
                 variant=self.bot.effort.get(room_id), timeout=timeout,
                 cancel=lambda: sess.cancelled, keep_session=True,
-                on_session=_note, log=lambda m: _log(f"{tag} {m}"))
+                on_session=_note, log=lambda m: _log(f"{tag} {m}"),
+                sender=ev.get("sender") or "")
             if result.outcome == "succeeded":
                 _log(f"{tag} /new answered ({len(result.text)} chars)")
             else:
@@ -2387,7 +2388,8 @@ class MessageWatcher:
             result = self.bot.opencode.continue_session(
                 sid, prompt=render_text(action.prompt, values),
                 timeout=action.timeout, cancel=lambda: sess.cancelled,
-                keep_session=True, log=lambda m: _log(f"{tag} {m}"))
+                keep_session=True, log=lambda m: _log(f"{tag} {m}"),
+                sender=ev.get("sender") or "")
             if _session_vanished(result):
                 # the OpenCode server lost the session behind our back
                 # (a session cleanup, a prune, lost storage) — do not let
@@ -2441,7 +2443,8 @@ class MessageWatcher:
                 timeout=action.timeout, cancel=lambda: sess.cancelled,
                 keep_session=True,  # lifetime is decided below
                 on_session=_note_session,
-                log=lambda m: _log(f"{tag} {m}"))
+                log=lambda m: _log(f"{tag} {m}"),
+                sender=ev.get("sender") or "")
         dt = time.monotonic() - started
         if result.outcome == "succeeded":
             _log(f"{tag} answered in {dt:.1f}s ({len(result.text)} chars)")
