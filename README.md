@@ -19,6 +19,13 @@ Grafana, CI, ... ──HTTP──▶ MatrixWebhooker ──Matrix API──▶ p
                          OpenCode server (AI actions)
 ```
 
+## See also
+
+- [SafeApprovalMCP](https://github.com/LD-Reborn/SafeApprovalMCP) —
+  human-in-the-loop approvals (single-use HTTPS link + E2EE password) and a
+  memory-only secret relay for coding agents; its root daemon uses this
+  gateway to post approval requests into your Matrix room.
+
 ## Setup
 
 1. Copy and fill in the config files:
