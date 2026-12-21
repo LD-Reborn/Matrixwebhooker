@@ -25,6 +25,11 @@ Grafana, CI, ... ──HTTP──▶ MatrixWebhooker ──Matrix API──▶ p
   human-in-the-loop approvals (single-use HTTPS link + E2EE password) and a
   memory-only secret relay for coding agents; its root daemon uses this
   gateway to post approval requests into your Matrix room.
+- [BitwardenMCP](https://github.com/LD-Reborn/BitwardenMCP) — Bitwarden /
+  Vaultwarden lookups for agents that never reveal a secret in chat: values
+  become single-use SafeApproval handles, and releasing one (or unlocking
+  the vault) runs an approval round through SafeApproval — which posts to
+  your Matrix room via this gateway.
 
 ## Setup
 
